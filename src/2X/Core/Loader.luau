@@ -30,7 +30,8 @@ const SLOW_INIT_WARNING = 1
 const logger = Logger.new("2X Loader")
 const booted: { [string]: any } = {}
 const known: { Entry } = {}
-const resolved: { [string]: Entry } = {}
+-- Every lookup is cached, including misses and ambiguous names; cleared when modules are added.
+const resolved: { [string]: { entry: Entry?, problem: string? } } = {}
 const bootedSignal = Signal.new()
 
 const Loader = {
@@ -46,8 +47,11 @@ end
 
 -- Resolves "Name", "Folder/Name" or "Server/Folder/Name" to exactly one entry.
 function Loader.Resolve(name: string, pool: { Entry }?): (Entry?, string?)
-	if not pool and resolved[name] then
-		return resolved[name], nil
+	if not pool then
+		const cached = resolved[name]
+		if cached then
+			return cached.entry, cached.problem
+		end
 	end
 
 	local found: Entry? = nil
@@ -59,14 +63,16 @@ function Loader.Resolve(name: string, pool: { Entry }?): (Entry?, string?)
 		end
 	end
 
+	local problem: string? = nil
 	if #ids > 1 then
 		table.sort(ids)
-		return nil, string.format("%q is ambiguous (%s); use a longer path such as %q", name, table.concat(ids, ", "), ids[1])
+		found = nil
+		problem = string.format("%q is ambiguous (%s); use a longer path such as %q", name, table.concat(ids, ", "), ids[1])
 	end
-	if found and not pool then
-		resolved[name] = found
+	if not pool then
+		resolved[name] = { entry = found, problem = problem }
 	end
-	return found, nil
+	return found, problem
 end
 
 const function dependenciesOf(entry: Entry): { string }

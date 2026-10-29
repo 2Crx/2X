@@ -48,7 +48,7 @@ return function(context: Context): Types.SideApi
 	const functionLimiter = RateLimiter.new()
 	const scratch = Codec.NewWriter()
 	const openSignal = Signal.new()
-	const state = { nextId = 0, open = false }
+	const state = { nextId = 0, open = false, flushingHooks = false }
 
 	const api = {
 		PlayerReady = Signal.new(),
@@ -145,6 +145,23 @@ return function(context: Context): Types.SideApi
 		assert(typeof(player) == "Instance" and player:IsA("Player"), "[2X Network] Server calls expect a Player as the target")
 	end
 
+	-- Hooks queue work such as State patches. Running them before every reliable send keeps
+	-- that work ahead of any event fired after it, so handlers never see stale state.
+	const function runFlushHooks()
+		if state.flushingHooks then
+			return
+		end
+
+		state.flushingHooks = true
+		for _, hook in context.flushHooks do
+			const ok, err = pcall(hook)
+			if not ok then
+				logger:Error("Flush hook failed: %s", tostring(err))
+			end
+		end
+		state.flushingHooks = false
+	end
+
 	const function fireTo(name: string, targets: { Player }, ...: any)
 		const definition = context.definition(name)
 		if definition.unreliable then
@@ -152,6 +169,7 @@ return function(context: Context): Types.SideApi
 			return
 		end
 
+		runFlushHooks()
 		Codec.Reset(scratch)
 		Codec.WriteMessage(scratch, definition.id :: number, definition.codec, ...)
 
@@ -418,12 +436,7 @@ return function(context: Context): Types.SideApi
 	function api.MarkReady() end
 
 	RunService.Heartbeat:Connect(function()
-		for _, hook in context.flushHooks do
-			const ok, err = pcall(hook)
-			if not ok then
-				logger:Error("Flush hook failed: %s", tostring(err))
-			end
-		end
+		runFlushHooks()
 
 		for player, writer in outbound do
 			if writer.count > 0 and ready[player] then

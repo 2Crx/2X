@@ -39,6 +39,9 @@ const function runnerLoop(...: any)
 	end
 end
 
+-- Connections are numbered in connect order, so a Fire can skip ones connected while it runs.
+local nextConnectionId = 0
+
 const ConnectionClass = {}
 ConnectionClass.__index = ConnectionClass
 
@@ -53,6 +56,9 @@ function ConnectionClass.Disconnect(self: any)
 	const signal = self._signal
 	if signal._head == self then
 		signal._head = self._next
+		if signal._tail == self then
+			signal._tail = nil
+		end
 		return
 	end
 
@@ -62,6 +68,9 @@ function ConnectionClass.Disconnect(self: any)
 	end
 	if previous then
 		previous._next = self._next
+		if signal._tail == self then
+			signal._tail = previous
+		end
 	end
 end
 
@@ -71,20 +80,28 @@ const SignalClass = {}
 SignalClass.__index = SignalClass
 
 const function newSignal(): Signal<...any>
-	return setmetatable({ _head = nil }, SignalClass) :: any
+	return setmetatable({ _head = nil, _tail = nil }, SignalClass) :: any
 end
 
 function SignalClass.Connect(self: any, handler: (...any) -> ()): Connection
 	assert(type(handler) == "function", "[2X Signal] Connect expects a function")
 
+	nextConnectionId += 1
 	const connection = setmetatable({
 		Connected = true,
 		_signal = self,
 		_handler = handler,
-		_next = self._head,
+		_id = nextConnectionId,
+		_next = nil,
 	}, ConnectionClass)
 
-	self._head = connection
+	const tail = self._tail
+	if tail then
+		tail._next = connection
+	else
+		self._head = connection
+	end
+	self._tail = connection
 	return connection :: any
 end
 
@@ -106,8 +123,9 @@ function SignalClass.Wait(self: any): ...any
 end
 
 function SignalClass.Fire(self: any, ...: any)
+	const limit = nextConnectionId
 	local connection = self._head
-	while connection do
+	while connection and connection._id <= limit do
 		if connection.Connected then
 			if not freeRunner then
 				freeRunner = coroutine.create(runnerLoop)
@@ -125,6 +143,7 @@ function SignalClass.DisconnectAll(self: any)
 		connection = connection._next
 	end
 	self._head = nil
+	self._tail = nil
 end
 
 SignalClass.Destroy = SignalClass.DisconnectAll
@@ -219,6 +238,10 @@ const Signal = {
 	new = newSignal,
 	newInvoker = newInvoker,
 }
+
+function Signal.HasConnections(signal: Signal<...any>): boolean
+	return (signal :: any)._head ~= nil
+end
 
 function Signal.Fire(name: string, ...: any)
 	getEvent(name):Fire(...)

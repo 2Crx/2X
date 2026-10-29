@@ -191,6 +191,10 @@ const function createServer()
 	end
 
 	Network.BeforeFlush(function()
+		if next(dirtyStates) == nil then
+			return
+		end
+
 		for state in dirtyStates do
 			if state._needsInit then
 				send(state, OP_INIT, state._value)
@@ -227,6 +231,7 @@ const function createServer()
 			Changed = Signal.new(),
 			_value = if data then data else deepClone(initial),
 			_destroyed = false,
+			_bound = data ~= nil,
 			_needsInit = false,
 			_dirty = nil,
 		}, ServerStateClass)
@@ -279,12 +284,17 @@ const function createServer()
 		assert(not self._destroyed, "[2X State] Cannot Replace on a destroyed state")
 		assert(type(value) == "table", "[2X State] Replace expects a table")
 
-		-- in place, so a table passed as options.data stays the one being saved
-		const previous = deepClone(self._value)
-		const incoming = deepClone(value)
-		table.clear(self._value)
-		for key, item in incoming do
-			self._value[key] = item
+		local previous = self._value
+		if self._bound then
+			-- in place, so a table passed as options.data stays the one being saved
+			previous = if Signal.HasConnections(self.Changed) then deepClone(self._value) else nil
+			const incoming = deepClone(value)
+			table.clear(self._value)
+			for key, item in incoming do
+				self._value[key] = item
+			end
+		else
+			self._value = deepClone(value)
 		end
 
 		markInit(self)
@@ -340,10 +350,31 @@ end
 type ObserverNode = {
 	signal: Signal.Signal<()>?,
 	children: { [any]: ObserverNode },
+	parent: ObserverNode?,
+	key: any,
 }
 
-const function newNode(): ObserverNode
-	return { signal = nil, children = {} }
+const function newNode(parent: ObserverNode?, key: any): ObserverNode
+	return { signal = nil, children = {}, parent = parent, key = key }
+end
+
+-- Removes nodes that no longer have observers or children, walking up toward the root.
+const function prune(node: ObserverNode)
+	local current: ObserverNode? = node
+	while current do
+		const signal = current.signal
+		if signal and Signal.HasConnections(signal :: any) then
+			return
+		end
+		current.signal = nil
+
+		const parent = current.parent
+		if not parent or next(current.children) ~= nil or parent.children[current.key] ~= current then
+			return
+		end
+		parent.children[current.key] = nil
+		current = parent
+	end
 end
 
 -- Collects the observers affected by a change at path: its ancestors, itself and its subtree.
@@ -388,7 +419,7 @@ const function createClient()
 			Loaded = false,
 			Changed = Signal.new(),
 			_loadedSignal = Signal.new(),
-			_observers = newNode(),
+			_observers = newNode(nil, nil),
 			_value = nil,
 		}, ReplicaClass)
 		replicas[key] = created
@@ -418,7 +449,7 @@ const function createClient()
 		for _, key in keys do
 			local child = node.children[key]
 			if not child then
-				child = newNode()
+				child = newNode(node, key)
 				node.children[key] = child
 			end
 			node = child
@@ -429,9 +460,21 @@ const function createClient()
 			signal = Signal.new()
 			node.signal = signal
 		end
-		return (signal :: any):Connect(function()
+		const connection = (signal :: any):Connect(function()
 			observer(self:Get(keys))
 		end)
+
+		const handle = { Connected = true }
+		function handle.Disconnect()
+			if not handle.Connected then
+				return
+			end
+			handle.Connected = false
+			connection:Disconnect()
+			prune(node)
+		end
+		handle.Destroy = handle.Disconnect
+		return handle :: any
 	end
 
 	function ReplicaClass.Wait(self: any): any

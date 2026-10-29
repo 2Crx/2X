@@ -115,7 +115,7 @@ Moves.Toast:OnClient(function(text) end)
 | `FireClient(player, value)`, `FireAllClients(value)`, `FireOtherClients(player, value)`, `FireClients(players, value)` | `FireServer(value)` |
 | `OnServer(function(player, value) end)` | `OnClient(function(value) end)` |
 
-**What is and isn't checked.** The schema is checked at runtime: values that don't match it are rejected when they are sent and when they are received. The `:: X.Remote<...>` annotation is what the type checker sees. Nothing checks that the annotation matches the schema, so keep the two in sync. There is no codegen step. Schemas are compiled into closures once, when `Define` runs, which is fast, but a generated serializer such as Blink's will still be faster.
+**What is and isn't checked.** The schema is checked at runtime: values that don't match it are rejected when they are sent and when they are received. Static types are opt-in: `Define` returns `Remote<any>`, and the `:: X.Remote<...>` annotation is all the type checker sees. A wrong annotation compiles fine, so keep it in sync with the schema. There is no codegen step. Schemas are compiled into closures once, when `Define` runs, which is fast, but a generated serializer such as Blink's will still be faster.
 
 **Schema types:** `u8 u16 u32 i8 i16 i32 f32 f64 bool string vector2 vector3 cframe color3 instance any`
 
@@ -187,7 +187,7 @@ X.State.Player("Stats", otherPlayer):Get("Level") -- needs public = true
 X.State.Global("Round"):Observe(function(round) end)
 ```
 
-When a player joins they get a full snapshot. After that, changes are batched: everything changed in one frame goes out as a single message per state at the end of that frame, so ten `Increment` calls cost one message. A player's states are removed when they leave.
+When a player joins they get a full snapshot. After that, changes are batched: changes are held and sent as one message per state, so ten `Increment` calls cost one message. Held changes are always sent before the next reliable event, so if you `Increment` a wallet and then fire a toast, the client's replica already has the new value when its toast handler runs. Unreliable events have no ordering guarantee. A player's states are removed when they leave.
 
 The server API is typed as `any` (for example `X.State.Player(...)`). Annotate the result for type checking: `const stats: X.ServerState = X.State.Player(...)`, or `X.Replica` on the client.
 
@@ -267,7 +267,7 @@ X.TweenService
 X.Heartbeat(5) -- wait 5 frames
 ```
 
-- **Signal:** handlers run on a reused thread, so a fire is cheap. Handlers run newest-connected first, and a handler connected during a fire waits for the next one.
+- **Signal:** handlers run on a reused thread, so a fire is cheap. Handlers run in the order they were connected, and a handler connected during a fire waits for the next one.
 - **Trove:** `Add`, `Connect`, `Clone`, `Construct`, `Extend`, `Remove`, `AttachToInstance`, `Clean`/`Destroy`.
 - **Logger:** `Debug`, `Info`, `Warn`, `Error`, `Child`. Set the minimum level with `X.Logger.SetLevel("Warn")`.
 - **Promise:** `X.Promise` is [evaera's Promise library](https://eryn.io/roblox-lua-promise/).

@@ -208,7 +208,7 @@ function Network.Configure(overrides: { [string]: number | boolean })
 	end
 end
 
--- Runs synchronously each Heartbeat right before batches are sent (server only).
+-- Server only. Runs synchronously before every reliable send and before each Heartbeat flush.
 function Network.BeforeFlush(hook: () -> ())
 	table.insert(context.flushHooks, hook)
 end
