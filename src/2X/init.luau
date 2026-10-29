@@ -13,6 +13,12 @@ const Network = require(Core.Network)
 const State = require(Core.State)
 const Debug = require(Core.Debug)
 
+export type Remote<T> = Network.Remote<T>
+export type ServerState = State.ServerState
+export type Replica = State.Replica
+export type Signal<T...> = Signal.Signal<T...>
+export type Connection = Signal.Connection
+
 const SIDE_ROOT_NAME = "2X"
 const CLIENT_ROOT_TIMEOUT = 10
 
@@ -21,7 +27,7 @@ const logger = Logger.new("2X")
 const loadedSignal = Signal.new()
 
 const X = {
-	Version = "1.0.0",
+	Version = "2.0.0",
 	Loaded = false,
 	IsClient = isClient,
 	IsServer = not isClient,
@@ -89,8 +95,8 @@ function X.Await(name: string, timeout: number?): any
 			return
 		end
 
-		const connection = Loader.Booted:Connect(function(bootedName: string, module: any)
-			if bootedName == name then
+		const connection = Loader.Booted:Connect(function(bootedId: string, module: any)
+			if Loader.Matches(bootedId, name) then
 				resolve(module)
 			end
 		end)
@@ -110,12 +116,12 @@ end
 
 const function boot()
 	const entries: { Loader.Entry } = {}
-	Loader.Collect(script.Util, X.Util, entries)
-	Loader.Collect(script.Shared, X.Shared, entries)
+	Loader.Collect(script.Util, X.Util, entries, "Util")
+	Loader.Collect(script.Shared, X.Shared, entries, "Shared")
 
 	const root = sideRoot()
 	if root then
-		Loader.Collect(root, if isClient then X.Client else X.Server, entries)
+		Loader.Collect(root, if isClient then X.Client else X.Server, entries, if isClient then "Client" else "Server")
 	else
 		logger:Warn("%s.%s was not found; only shared modules were loaded", if isClient then "PlayerScripts" else "ServerScriptService", SIDE_ROOT_NAME)
 	end

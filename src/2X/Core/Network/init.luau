@@ -12,6 +12,7 @@ export type DefineOptions = Types.DefineOptions
 export type FunctionOptions = Types.FunctionOptions
 export type Stat = Types.Stat
 export type Config = Types.Config
+export type Remote<T> = Types.Remote<T>
 
 const config: Types.Config = {
 	defaultRate = 60,
@@ -20,8 +21,8 @@ const config: Types.Config = {
 	maxInboundMessages = 512,
 	maxQueuedBytes = 262144,
 	unreliableLimit = 900,
-	invokeTimeout = 5,
 	undeclaredWarning = 10,
+	strict = true,
 }
 
 const context = {
@@ -36,6 +37,7 @@ const context = {
 	stats = {},
 	violations = 0,
 	onDefinition = nil,
+	flushHooks = {},
 } :: Types.Context
 
 const function assertName(name: any)
@@ -121,7 +123,46 @@ const Network = {
 	MarkReady = side.MarkReady,
 }
 
-function Network.Define(name: string, schema: Schema?, options: DefineOptions?)
+const RemoteClass = {}
+RemoteClass.__index = RemoteClass
+
+function RemoteClass.FireServer(self: any, value: any)
+	assert(not RunService:IsServer(), "[2X Network] FireServer is only available on the client")
+	Network.Fire(self.Name, value)
+end
+
+const function assertServer(method: string)
+	assert(RunService:IsServer(), string.format("[2X Network] %s is only available on the server", method))
+end
+
+function RemoteClass.FireClient(self: any, player: Player, value: any)
+	assertServer("FireClient")
+	Network.Fire(self.Name, player, value)
+end
+
+function RemoteClass.FireAllClients(self: any, value: any)
+	Network.FireAll(self.Name, value)
+end
+
+function RemoteClass.FireOtherClients(self: any, excluded: Player, value: any)
+	Network.FireExcept(self.Name, excluded, value)
+end
+
+function RemoteClass.FireClients(self: any, players: { Player }, value: any)
+	Network.FireList(self.Name, players, value)
+end
+
+function RemoteClass.OnServer(self: any, handler: (Player, any) -> ()): any
+	assertServer("OnServer")
+	return Network.Fired(self.Name):Connect(handler)
+end
+
+function RemoteClass.OnClient(self: any, handler: (any) -> ()): any
+	assert(not RunService:IsServer(), "[2X Network] OnClient is only available on the client")
+	return Network.Fired(self.Name):Connect(handler)
+end
+
+function Network.Define(name: string, schema: Schema?, options: DefineOptions?): Remote<any>
 	const definition = context.definition(name)
 	if definition.explicit then
 		context.logger:Warn("%q was defined twice; the second definition wins", name)
@@ -132,6 +173,8 @@ function Network.Define(name: string, schema: Schema?, options: DefineOptions?)
 	definition.unreliable = options ~= nil and options.unreliable == true
 	definition.rate = if options and options.rate then options.rate else config.defaultRate
 	definition.guard = if options then options.guard else nil
+
+	return table.freeze(setmetatable({ Name = name }, RemoteClass)) :: any
 end
 
 function Network.DefineFunction(name: string, options: FunctionOptions)
@@ -156,13 +199,18 @@ function Network.InvokeAsync(name: string, ...: any): any
 	end)
 end
 
-function Network.Configure(overrides: { [string]: number })
+function Network.Configure(overrides: { [string]: number | boolean })
 	const settings = config :: any
 	for key, value in overrides do
 		assert(settings[key] ~= nil, "[2X Network] Unknown config key " .. tostring(key))
-		assert(type(value) == "number", "[2X Network] Config values are numbers")
+		assert(type(value) == type(settings[key]), string.format("[2X Network] %s expects a %s", tostring(key), type(settings[key])))
 		settings[key] = value
 	end
+end
+
+-- Runs synchronously each Heartbeat right before batches are sent (server only).
+function Network.BeforeFlush(hook: () -> ())
+	table.insert(context.flushHooks, hook)
 end
 
 function Network.GetStats(): { [string]: Types.Stat }

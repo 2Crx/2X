@@ -44,8 +44,8 @@ export type Config = {
 	maxInboundMessages: number,
 	maxQueuedBytes: number,
 	unreliableLimit: number,
-	invokeTimeout: number,
 	undeclaredWarning: number,
+	strict: boolean,
 }
 
 export type Context = {
@@ -60,6 +60,7 @@ export type Context = {
 	stats: { [string]: Stat },
 	violations: number,
 	onDefinition: ((definition: Definition) -> ())?,
+	flushHooks: { () -> () },
 	definition: (name: string) -> Definition,
 	event: (name: string) -> Event,
 	invoker: (name: string) -> Invoker,
@@ -80,6 +81,17 @@ export type SideApi = {
 	IsReady: (player: Player) -> boolean,
 	Open: () -> (),
 	MarkReady: () -> (),
+}
+
+export type Remote<T> = {
+	Name: string,
+	FireServer: (self: Remote<T>, value: T) -> (),
+	FireClient: (self: Remote<T>, player: Player, value: T) -> (),
+	FireAllClients: (self: Remote<T>, value: T) -> (),
+	FireOtherClients: (self: Remote<T>, excluded: Player, value: T) -> (),
+	FireClients: (self: Remote<T>, players: { Player }, value: T) -> (),
+	OnServer: (self: Remote<T>, handler: (player: Player, value: T) -> ()) -> Signal.Connection,
+	OnClient: (self: Remote<T>, handler: (value: T) -> ()) -> Signal.Connection,
 }
 
 return {

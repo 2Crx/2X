@@ -131,8 +131,8 @@ return function(context: Context): Types.SideApi
 		return context.event(name)
 	end
 
-	function api.Invoked(name: string): Types.Invoker
-		return context.invoker(name)
+	function api.Invoked(): never
+		error("[2X Network] Clients cannot handle invokes; the server fires events to clients instead", 2)
 	end
 
 	function api.Invoke(name: string, ...: any): ...any
@@ -191,14 +191,6 @@ return function(context: Context): Types.SideApi
 
 	reliable.OnClientEvent:Connect(receive)
 	unreliable.OnClientEvent:Connect(receive)
-
-	request.OnClientInvoke = function(name: string, ...: any): ...any
-		const invoker = context.invokers[name]
-		if not invoker then
-			return nil
-		end
-		return invoker:Invoke(...)
-	end
 
 	RunService.Heartbeat:Connect(flush)
 

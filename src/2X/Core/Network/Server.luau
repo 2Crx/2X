@@ -45,6 +45,7 @@ return function(context: Context): Types.SideApi
 	const lastViolationLog: { [Player]: number } = {}
 	const pendingInbound: { PendingBatch } = {}
 	const limiter = RateLimiter.new()
+	const functionLimiter = RateLimiter.new()
 	const scratch = Codec.NewWriter()
 	const openSignal = Signal.new()
 	const state = { nextId = 0, open = false }
@@ -123,10 +124,11 @@ return function(context: Context): Types.SideApi
 		end
 	end
 
-	const function enqueue(definition: Definition, player: Player, ...: any)
+	-- scratch holds one encoded message; it is copied into each player's batch
+	const function enqueue(definition: Definition, player: Player, stat: Types.Stat)
 		const writer = writerFor(player)
 		if writer.cursor >= config.maxQueuedBytes then
-			context.stat(definition.name).dropped += 1
+			stat.dropped += 1
 			if not overflowWarned[player] then
 				overflowWarned[player] = true
 				logger:Warn("Outbound queue for %s is full; dropping messages until they are ready", player.Name)
@@ -134,12 +136,9 @@ return function(context: Context): Types.SideApi
 			return
 		end
 
-		const before = writer.cursor
-		Codec.WriteMessage(writer, definition.id :: number, definition.codec, ...)
-
-		const stat = context.stat(definition.name)
+		Codec.Append(writer, scratch)
 		stat.sent += 1
-		stat.sentBytes += writer.cursor - before
+		stat.sentBytes += scratch.cursor
 	end
 
 	const function assertPlayer(player: any)
@@ -153,9 +152,13 @@ return function(context: Context): Types.SideApi
 			return
 		end
 
+		Codec.Reset(scratch)
+		Codec.WriteMessage(scratch, definition.id :: number, definition.codec, ...)
+
+		const stat = context.stat(definition.name)
 		for _, player in targets do
 			if player.Parent == Players then
-				enqueue(definition, player, ...)
+				enqueue(definition, player, stat)
 			end
 		end
 	end
@@ -221,6 +224,11 @@ return function(context: Context): Types.SideApi
 	end
 
 	const function dispatchUntyped(player: Player, definition: Definition, ...: any)
+		if config.strict and not definition.guard then
+			violation(player, "untyped event without a guard (strict mode)", definition.name)
+			return
+		end
+
 		if not passesGuard(definition.guard, player, ...) then
 			violation(player, "rejected by guard", definition.name)
 			return
@@ -352,7 +360,7 @@ return function(context: Context): Types.SideApi
 
 		const options = context.functionOptions[name]
 		const rate = if options and options.rate then options.rate else config.functionRate
-		if not limiter:Allow(player, "fn:" .. name, rate) then
+		if not functionLimiter:Allow(player, name, rate) then
 			violation(player, "rate limited", name)
 			return nil
 		end
@@ -375,44 +383,21 @@ return function(context: Context): Types.SideApi
 
 	request.OnServerInvoke = handleRequest
 
-	function api.Invoke(name: string, player: Player, ...: any): ...any
-		assertPlayer(player)
-		if not ready[player] then
-			return nil
+	function api.Invoke(): never
+		error("[2X Network] The server cannot invoke clients; fire an event and have the client fire one back", 2)
+	end
+
+	const function warnUnprotected()
+		if not config.strict then
+			return
 		end
 
-		const thread = coroutine.running()
-		const call = { finished = false }
-
-		task.spawn(function(...)
-			const results = table.pack(pcall(request.InvokeClient, request, player, name, ...))
-			if call.finished then
-				return
+		for name in context.events do
+			const definition = context.definitions[name]
+			if definition and not definition.codec and not definition.guard and string.sub(name, 1, 5) ~= "__2X_" then
+				logger:Warn("Clients cannot fire %q: strict mode drops untyped events. Give it a schema with Define or a Guard", name)
 			end
-			call.finished = true
-			task.spawn(thread, results)
-		end, ...)
-
-		task.delay(config.invokeTimeout, function()
-			if call.finished then
-				return
-			end
-			call.finished = true
-			task.spawn(thread, nil)
-		end)
-
-		context.stat(name).sent += 1
-
-		const results = coroutine.yield()
-		if not results then
-			logger:Warn("Invoke(%q) to %s timed out after %.1fs", name, player.Name, config.invokeTimeout)
-			return nil
 		end
-		if not results[1] then
-			logger:Warn("Invoke(%q) to %s failed: %s", name, player.Name, tostring(results[2]))
-			return nil
-		end
-		return table.unpack(results, 2, results.n)
 	end
 
 	function api.Open()
@@ -421,6 +406,7 @@ return function(context: Context): Types.SideApi
 		end
 
 		state.open = true
+		warnUnprotected()
 		const queued = table.clone(pendingInbound)
 		table.clear(pendingInbound)
 		for _, batch in queued do
@@ -432,6 +418,13 @@ return function(context: Context): Types.SideApi
 	function api.MarkReady() end
 
 	RunService.Heartbeat:Connect(function()
+		for _, hook in context.flushHooks do
+			const ok, err = pcall(hook)
+			if not ok then
+				logger:Error("Flush hook failed: %s", tostring(err))
+			end
+		end
+
 		for player, writer in outbound do
 			if writer.count > 0 and ready[player] then
 				reliable:FireClient(player, Codec.Finish(writer))
@@ -446,6 +439,7 @@ return function(context: Context): Types.SideApi
 		overflowWarned[player] = nil
 		lastViolationLog[player] = nil
 		limiter:Remove(player)
+		functionLimiter:Remove(player)
 	end)
 
 	transport.Parent = context.root
