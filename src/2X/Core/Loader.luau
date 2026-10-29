@@ -4,6 +4,7 @@ const Logger = require(script.Parent.Logger)
 
 export type Entry = {
 	name: string,
+	id: string,
 	path: string,
 	module: any,
 }
@@ -28,11 +29,45 @@ const SLOW_INIT_WARNING = 1
 
 const logger = Logger.new("2X Loader")
 const booted: { [string]: any } = {}
+const known: { Entry } = {}
+const resolved: { [string]: Entry } = {}
 const bootedSignal = Signal.new()
 
 const Loader = {
 	Booted = bootedSignal,
 }
+
+const function matches(entry: Entry, name: string): boolean
+	if string.find(name, "/", 1, true) then
+		return entry.id == name or string.sub(entry.id, -#name - 1) == "/" .. name
+	end
+	return entry.name == name
+end
+
+-- Resolves "Name", "Folder/Name" or "Server/Folder/Name" to exactly one entry.
+function Loader.Resolve(name: string, pool: { Entry }?): (Entry?, string?)
+	if not pool and resolved[name] then
+		return resolved[name], nil
+	end
+
+	local found: Entry? = nil
+	local ids: { string } = {}
+	for _, entry in pool or known do
+		if matches(entry, name) then
+			found = entry
+			table.insert(ids, entry.id)
+		end
+	end
+
+	if #ids > 1 then
+		table.sort(ids)
+		return nil, string.format("%q is ambiguous (%s); use a longer path such as %q", name, table.concat(ids, ", "), ids[1])
+	end
+	if found and not pool then
+		resolved[name] = found
+	end
+	return found, nil
+end
 
 const function dependenciesOf(entry: Entry): { string }
 	const module = entry.module
@@ -61,7 +96,7 @@ const function lifecycleMethod(module: any, name: string): ((...any) -> ...any)?
 	return nil
 end
 
-const function requireModule(child: ModuleScript, target: { [string]: any }, entries: { Entry })
+const function requireModule(child: ModuleScript, target: { [string]: any }, entries: { Entry }, prefix: string)
 	const ok, result = pcall(require, child)
 	if not ok then
 		logger:Error("Failed to require %s: %s", child:GetFullName(), tostring(result))
@@ -73,24 +108,24 @@ const function requireModule(child: ModuleScript, target: { [string]: any }, ent
 	end
 
 	target[child.Name] = result
-	table.insert(entries, { name = child.Name, path = child:GetFullName(), module = result })
+	table.insert(entries, { name = child.Name, id = prefix .. "/" .. child.Name, path = child:GetFullName(), module = result })
 end
 
-function Loader.Collect(container: Instance, target: { [string]: any }, entries: { Entry })
+function Loader.Collect(container: Instance, target: { [string]: any }, entries: { Entry }, prefix: string)
 	for _, child in container:GetChildren() do
 		if child:IsA("ModuleScript") then
-			requireModule(child, target, entries)
+			requireModule(child, target, entries, prefix)
 		elseif child:IsA("Folder") then
 			const existing = target[child.Name]
 			const nested = if type(existing) == "table" then existing else {}
 			target[child.Name] = nested
-			Loader.Collect(child, nested, entries)
+			Loader.Collect(child, nested, entries, prefix .. "/" .. child.Name)
 		end
 	end
 end
 
-function Loader.Visit(entry: Entry, byName: { [string]: Entry }, state: VisitState, ordered: { Entry }, stack: { string })
-	const mark = state[entry.name]
+function Loader.Visit(entry: Entry, pool: { Entry }, state: VisitState, ordered: { Entry }, stack: { string })
+	const mark = state[entry.id]
 	if mark == "Done" then
 		return
 	end
@@ -100,49 +135,44 @@ function Loader.Visit(entry: Entry, byName: { [string]: Entry }, state: VisitSta
 		return
 	end
 
-	state[entry.name] = "Visiting"
+	state[entry.id] = "Visiting"
 	table.insert(stack, entry.name)
 
 	for _, dependency in dependenciesOf(entry) do
-		const target = byName[dependency]
-		if target then
-			Loader.Visit(target, byName, state, ordered, stack)
-		elseif booted[dependency] == nil then
-			logger:Warn("%s depends on %q, which does not exist", entry.name, dependency)
+		const target, problem = Loader.Resolve(dependency, pool)
+		if problem then
+			logger:Error("%s depends on %s", entry.id, problem)
+		elseif target then
+			Loader.Visit(target, pool, state, ordered, stack)
+		else
+			logger:Warn("%s depends on %q, which does not exist", entry.id, dependency)
 		end
 	end
 
 	table.remove(stack)
-	state[entry.name] = "Done"
+	state[entry.id] = "Done"
 	table.insert(ordered, entry)
 end
 
 function Loader.Order(entries: { Entry }): { Entry }
-	const byName: { [string]: Entry } = {}
-	for _, entry in entries do
-		if byName[entry.name] then
-			logger:Warn("Two modules are named %q (%s and %s); dependencies resolve to the second", entry.name, byName[entry.name].path, entry.path)
-		end
-		byName[entry.name] = entry
-	end
-
 	const sorted = table.clone(entries)
 	table.sort(sorted, function(a, b)
-		return a.name < b.name
+		return a.id < b.id
 	end)
 
 	const ordered: { Entry } = {}
 	const state: VisitState = {}
 	const stack: { string } = {}
 	for _, entry in sorted do
-		Loader.Visit(entry, byName, state, ordered, stack)
+		Loader.Visit(entry, entries, state, ordered, stack)
 	end
 	return ordered
 end
 
 const function blockedBy(entry: Entry, failed: { [string]: true }): string?
 	for _, dependency in dependenciesOf(entry) do
-		if failed[dependency] then
+		const target = Loader.Resolve(dependency)
+		if target and failed[target.id] then
 			return dependency
 		end
 	end
@@ -154,7 +184,7 @@ const function initialize(entry: Entry, failed: { [string]: true }): Record
 
 	const blocker = blockedBy(entry, failed)
 	if blocker then
-		failed[entry.name] = true
+		failed[entry.id] = true
 		record.status = "Skipped"
 		record.reason = string.format("dependency %q failed", blocker)
 		logger:Warn("Skipped %s because %s", entry.name, record.reason)
@@ -171,7 +201,7 @@ const function initialize(entry: Entry, failed: { [string]: true }): Record
 	record.initTime = os.clock() - started
 
 	if not ok then
-		failed[entry.name] = true
+		failed[entry.id] = true
 		record.status = "Failed"
 		record.reason = tostring(err)
 		logger:Error("%s.Init failed: %s", entry.name, record.reason)
@@ -198,6 +228,10 @@ end
 
 function Loader.Boot(entries: { Entry }, label: string): Report
 	const bootStarted = os.clock()
+	for _, entry in entries do
+		table.insert(known, entry)
+	end
+	table.clear(resolved)
 	const ordered = Loader.Order(entries)
 	const failed: { [string]: true } = {}
 	const records: { Record } = {}
@@ -206,13 +240,13 @@ function Loader.Boot(entries: { Entry }, label: string): Report
 		const record = initialize(entry, failed)
 		table.insert(records, record)
 		if record.status == "Started" then
-			booted[entry.name] = entry.module
-			bootedSignal:Fire(entry.name, entry.module)
+			booted[entry.id] = entry.module
+			bootedSignal:Fire(entry.id, entry.module)
 		end
 	end
 
 	for _, entry in ordered do
-		if not failed[entry.name] then
+		if not failed[entry.id] then
 			start(entry)
 		end
 	end
@@ -225,11 +259,21 @@ function Loader.Boot(entries: { Entry }, label: string): Report
 end
 
 function Loader.Get(name: string): any
-	return booted[name]
+	const entry, problem = Loader.Resolve(name)
+	if problem then
+		error("[2X] " .. problem, 2)
+	end
+	return if entry then booted[entry.id] else nil
 end
 
 function Loader.IsBooted(name: string): boolean
-	return booted[name] ~= nil
+	const entry = Loader.Resolve(name)
+	return entry ~= nil and booted[entry.id] ~= nil
+end
+
+function Loader.Matches(id: string, name: string): boolean
+	const entry = Loader.Resolve(name)
+	return entry ~= nil and entry.id == id
 end
 
 return table.freeze(Loader)

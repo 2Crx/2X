@@ -3,7 +3,7 @@
 A Roblox game framework. Drop ModuleScripts into a folder and 2X loads them in the right order and starts them. You also get networking, replicated state and a set of everyday tools in the same package:
 
 - **Auto-loading modules** with `Init` → `Start` phases and dependency ordering
-- **Networking** that is easy to call, safe by default, batched every frame, and optionally typed and buffer-packed
+- **Networking** that is batched every frame, buffer-packed, and strict by default: clients can only fire events that have a schema or a guard
 - **Replicated state** that syncs server data to clients as small changes
 - **Tools:** Signal, Trove (cleanup), Promise, Logger, lazy services
 - **Debug overlay** in Studio (F7) with boot times and per-remote traffic
@@ -12,7 +12,7 @@ A Roblox game framework. Drop ModuleScripts into a folder and 2X loads them in t
 local X = require(game:GetService("ReplicatedStorage"):WaitForChild("2X"))
 ```
 
-> **Status:** early (v1.0.0). The core is unit tested, but 2X hasn't shipped in a live game yet. Please report bugs.
+> **Status:** early (v2.0.0). The core is unit tested, but 2X hasn't shipped in a live game yet. Please report bugs.
 
 ## Getting started
 
@@ -44,7 +44,7 @@ src/
 
 - Put every module inside one of those folders. Don't put modules loose next to `Boot`.
 - Sub-folders are fine. They become nested tables, for example `X.Server.Combat.DamageService`.
-- Module names must be unique, because dependencies are looked up by name.
+- Modules are identified by their path, such as `Server/Combat/DamageService` or `Shared/Coins`. A bare name like `"DamageService"` works while it is unique. If two modules share a name, a bare lookup raises an error listing both paths. Use any unique tail of the path instead, such as `"Combat/DamageService"`.
 
 ## Modules
 
@@ -67,7 +67,13 @@ end
 return RoundService
 ```
 
-Reach other modules through `X.Server.Name`, `X.Client.Name`, `X.Shared.Name`, `X.Util.Name` or `X.Get("Name")`.
+Reach other modules through `X.Server.Name`, `X.Client.Name`, `X.Shared.Name`, `X.Util.Name` or `X.Get("Name")`. `Dependencies`, `X.Get` and `X.Await` accept the same names and paths.
+
+**Types:** `X.Server.Name`, `X.Get(...)` and the other lookups are typed `any`, so `--!strict` can't catch a typo or a wrong call through them. When you want type checking, `require` the module directly. The loader already required it, so you get the same table:
+
+```lua
+const Coins = require(ReplicatedStorage["2X"].Shared.Coins) -- fully typed
+```
 
 **Boot order**
 
@@ -84,30 +90,57 @@ Require 2X at the top of any file, but only use other modules from inside `Init`
 
 ## Networking
 
-```lua
--- server
-X.Network.Fired("Emote"):Connect(function(player, emoteName) end)
-X.Network.Fire("Toast", player, "Saved!")
-X.Network.FireAll("Toast", "Round over")
-
--- client
-X.Network.Fire("Emote", "Wave")
-X.Network.Fired("Toast"):Connect(function(text) end)
-```
-
-**Typed events** are smaller and safer. Define them in a Shared module so both sides know the schema:
+Define each event once in a Shared module and export the handle it returns. Code that requires that module gets a typed handle, so you never type the event name again:
 
 ```lua
-X.Network.Define("Jump", { power = "u8" }, { rate = 10 })
+-- Shared/Moves.luau
+const Moves = {
+	Jump = X.Network.Define("Jump", { power = "u8" }, { rate = 10 }) :: X.Remote<{ power: number }>,
+	Toast = X.Network.Define("Toast", "string") :: X.Remote<string>,
+}
+return Moves
 
 -- server: request.power is guaranteed to be an integer from 0 to 255
-X.Network.Fired("Jump"):Connect(function(player, request) end)
+Moves.Jump:OnServer(function(player, request) end)
+Moves.Toast:FireClient(player, "Saved!")
+Moves.Toast:FireAllClients("Round over")
 
 -- client
-X.Network.Fire("Jump", { power = 75 })
+Moves.Jump:FireServer({ power = 75 })
+Moves.Toast:OnClient(function(text) end)
 ```
 
-**Functions:**
+| Server | Client |
+|---|---|
+| `FireClient(player, value)`, `FireAllClients(value)`, `FireOtherClients(player, value)`, `FireClients(players, value)` | `FireServer(value)` |
+| `OnServer(function(player, value) end)` | `OnClient(function(value) end)` |
+
+**What is and isn't checked.** The schema is checked at runtime: values that don't match it are rejected when they are sent and when they are received. The `:: X.Remote<...>` annotation is what the type checker sees. Nothing checks that the annotation matches the schema, so keep the two in sync. There is no codegen step. Schemas are compiled into closures once, when `Define` runs, which is fast, but a generated serializer such as Blink's will still be faster.
+
+**Schema types:** `u8 u16 u32 i8 i16 i32 f32 f64 bool string vector2 vector3 cframe color3 instance any`
+
+- `"string?"` or `X.Network.Optional(schema)` makes a value optional.
+- `{ "u16" }` is an array of that type.
+- `{ key = schema }` is a struct.
+- `X.Network.Map(keySchema, valueSchema)` is a map.
+- Floats reject NaN and infinity.
+- `any` and `instance` go through Roblox's own remote serialization, not the buffer.
+
+**Options:** `Define(name, schema?, { rate = perSecond, unreliable = true, guard = fn })` and `DefineFunction(name, { rate, guard })`.
+
+**Untyped events and strict mode**
+
+The name-based API (`X.Network.Fire(name, ...)`, `X.Network.Fired(name)`, and so on) still works, and it accepts any arguments. Server→client events have no restrictions. Client→server events are different: **strict mode is on by default**, and the server drops untyped events from clients unless the event has a guard:
+
+```lua
+X.Network.Guard("Emote", function(player, emoteName)
+	return type(emoteName) == "string" and #emoteName < 32
+end)
+```
+
+When the server boots it warns about every untyped event it listens to that has no guard. `X.Network.Configure({ strict = false })` turns strict mode off. If you do that, untyped client events reach your handler with whatever the client sent, so validate everything yourself.
+
+**Functions** (client → server only):
 
 ```lua
 -- server
@@ -120,29 +153,14 @@ const items = X.Network.Invoke("GetShop", "Weapons")
 X.Network.InvokeAsync("GetShop", "Weapons"):andThen(print)
 ```
 
-| Server | Client |
-|---|---|
-| `Fire(name, player, ...)` | `Fire(name, ...)` |
-| `FireAll(name, ...)`, `FireAllReady`, `FireExcept(name, player, ...)`, `FireList(name, players, ...)` | |
-| `Fired(name)` → signal `(player, ...)` | `Fired(name)` → signal `(...)` |
-| `Invoked(name).OnInvoke = function(player, ...) end` | `Invoked(name).OnInvoke = function(...) end` |
-| `Invoke(name, player, ...)` (times out and returns nil) | `Invoke(name, ...)`, `InvokeAsync(name, ...)` → Promise |
-| `Guard(name, function(player, ...) return ok end)` | |
-| `PlayerReady`, `IsReady(player)`, `Violation` signal `(player, reason, name?)` | |
+Function arguments have no schema, so check them in the handler or add a `Guard`. The server can't invoke clients, because a client can stall or lie in its reply. Fire an event to the client and have it fire one back.
 
-**Schema types:** `u8 u16 u32 i8 i16 i32 f32 f64 bool string vector2 vector3 cframe color3 instance any`
-
-- `"string?"` or `X.Network.Optional(schema)` makes a value optional.
-- `{ "u16" }` is an array of that type.
-- `{ key = schema }` is a struct.
-- `X.Network.Map(keySchema, valueSchema)` is a map.
-- Floats reject NaN and infinity.
-
-**Options:** `Define(name, schema?, { rate = perSecond, unreliable = true, guard = fn })` and `DefineFunction(name, { rate, guard })`.
+**Other calls:** `PlayerReady`, `IsReady(player)` and the `Violation` signal `(player, reason, name?)` on the server.
 
 **Built-in protection**
 
 - Only the server can create events, and the `player` passed to server handlers is always the real sender.
+- Client events need a schema or a guard (strict mode).
 - Every event and function has a per-player rate limit.
 - Batch size and message count are capped, and malformed data is rejected.
 - Any of the above fires `X.Network.Violation`. You decide what to do, such as kicking the player.
@@ -169,7 +187,48 @@ X.State.Player("Stats", otherPlayer):Get("Level") -- needs public = true
 X.State.Global("Round"):Observe(function(round) end)
 ```
 
-When a player joins they get a full snapshot. After that, only the changed paths are sent. A player's states are removed when they leave.
+When a player joins they get a full snapshot. After that, changes are batched: everything changed in one frame goes out as a single message per state at the end of that frame, so ten `Increment` calls cost one message. A player's states are removed when they leave.
+
+The server API is typed as `any` (for example `X.State.Player(...)`). Annotate the result for type checking: `const stats: X.ServerState = X.State.Player(...)`, or `X.Replica` on the client.
+
+**Saving data**
+
+2X doesn't save anything itself. Pass a table that your save library owns as `data`, and the state reads and writes that table in place: defaults are filled into missing keys, and every `Set` lands directly in your save data. With [ProfileStore](https://github.com/MadStudioRoblox/ProfileStore):
+
+```lua
+const PlayerStore = ProfileStore.New("PlayerData", { Coins = 0, Level = 1 })
+const profiles: { [Player]: any } = {}
+
+Players.PlayerAdded:Connect(function(player)
+	const profile = PlayerStore:StartSessionAsync(tostring(player.UserId), {
+		Cancel = function() return player.Parent ~= Players end,
+	})
+	if not profile then
+		player:Kick("Couldn't load your data")
+		return
+	end
+
+	profile:AddUserId(player.UserId)
+	profile:Reconcile()
+	profile.OnSessionEnd:Connect(function() player:Kick("Data session ended") end)
+	if player.Parent ~= Players then
+		profile:EndSession()
+		return
+	end
+
+	profiles[player] = profile
+	const stats = X.State.Player(player, "Stats", { Coins = 0, Level = 1 }, { data = profile.Data })
+	stats:Increment("Coins", 5) -- replicated, and saved by ProfileStore
+end)
+
+Players.PlayerRemoving:Connect(function(player)
+	const profile = profiles[player]
+	profiles[player] = nil
+	if profile then profile:EndSession() end
+end)
+```
+
+Change the data only through the state (`Set`, `Increment`, `Replace`, ...). Edits made straight to `profile.Data` will be saved but won't be replicated.
 
 | Server state | Client replica |
 |---|---|
@@ -185,7 +244,11 @@ const died = X.Signal.new()
 died:Connect(function(player) end)
 died:Fire(player)
 
-X.Signal.Fired("RoundEnded"):Connect(function(winner) end) -- named, same side only
+-- typed: export the signal from a module and require it
+const RoundEnded: X.Signal<Player> = X.Signal.new()
+
+-- named, same side only, untyped; easy for quick scripts but typos aren't caught
+X.Signal.Fired("RoundEnded"):Connect(function(winner) end)
 X.Signal.Fire("RoundEnded", winner)
 
 -- cleanup
@@ -204,6 +267,7 @@ X.TweenService
 X.Heartbeat(5) -- wait 5 frames
 ```
 
+- **Signal:** handlers run on a reused thread, so a fire is cheap. Handlers run newest-connected first, and a handler connected during a fire waits for the next one.
 - **Trove:** `Add`, `Connect`, `Clone`, `Construct`, `Extend`, `Remove`, `AttachToInstance`, `Clean`/`Destroy`.
 - **Logger:** `Debug`, `Info`, `Warn`, `Error`, `Child`. Set the minimum level with `X.Logger.SetLevel("Warn")`.
 - **Promise:** `X.Promise` is [evaera's Promise library](https://eryn.io/roblox-lua-promise/).
@@ -225,7 +289,7 @@ X.Debug.Report() -- print boot times and total traffic
 
 The repo includes a small coin system that shows a typed event and per-player state working together:
 
-- `src/2X/Shared/Coins.luau` defines the `ClaimCoins` event.
+- `src/2X/Shared/Coins.luau` defines the typed `ClaimCoins` event handle.
 - `src/Server/2X/CoinService.luau` creates each player's wallet and handles claims.
 - `src/Client/2X/CoinController.luau` watches the wallet and has `Claim(amount)`.
 

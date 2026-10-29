@@ -5,6 +5,9 @@ export type Writer = {
 	refs: { any },
 	untyped: { any },
 	count: number,
+	-- byte offsets of every ref/untyped index, so Append can rebase them
+	refSlots: { number },
+	untypedSlots: { number },
 }
 
 export type Reader = {
@@ -17,6 +20,8 @@ export type Reader = {
 export type Codec = {
 	write: (writer: Writer, value: any) -> (),
 	read: (reader: Reader) -> any,
+	-- only used after a failed write, to name the field that failed
+	explain: ((value: any) -> string?)?,
 }
 
 export type Schema = string | { [any]: any }
@@ -31,7 +36,7 @@ const MARKER = "__2X"
 const Codec = {}
 
 function Codec.NewWriter(): Writer
-	return { buf = buffer.create(INITIAL_SIZE), cursor = 0, refs = {}, untyped = {}, count = 0 }
+	return { buf = buffer.create(INITIAL_SIZE), cursor = 0, refs = {}, untyped = {}, count = 0, refSlots = {}, untypedSlots = {} }
 end
 
 function Codec.Reset(writer: Writer)
@@ -39,6 +44,8 @@ function Codec.Reset(writer: Writer)
 	writer.count = 0
 	table.clear(writer.refs)
 	table.clear(writer.untyped)
+	table.clear(writer.refSlots)
+	table.clear(writer.untypedSlots)
 end
 
 function Codec.Reserve(writer: Writer, bytes: number)
@@ -133,6 +140,7 @@ const function writeRef(writer: Writer, value: any)
 	else
 		table.insert(writer.refs, value)
 		assert(#writer.refs <= MAX_COUNT, "too many references in one batch")
+		table.insert(writer.refSlots, writer.cursor)
 		buffer.writeu16(writer.buf, writer.cursor, #writer.refs)
 	end
 	writer.cursor += 2
@@ -298,6 +306,7 @@ const function optional(inner: Codec): Codec
 			end
 			return inner.read(reader)
 		end,
+		explain = inner.explain,
 	}
 end
 
@@ -332,6 +341,21 @@ const function array(inner: Codec): Codec
 				result[index] = inner.read(reader)
 			end
 			return result
+		end,
+		explain = function(value: any): string?
+			if type(value) ~= "table" then
+				return nil
+			end
+
+			const probe = Codec.NewWriter()
+			for index, item in ipairs(value) do
+				const ok, err = pcall(inner.write, probe, item)
+				if not ok then
+					const nested = if inner.explain then inner.explain(item) else nil
+					return string.format("index %d: %s", index, nested or tostring(err))
+				end
+			end
+			return nil
 		end,
 	}
 end
@@ -412,11 +436,24 @@ function Codec.CompileStruct(schema: { [any]: any }): Codec
 		write = function(writer: Writer, value: any)
 			expectType(value, "table")
 			for index, key in keys do
-				const ok, err = pcall(fields[index].write, writer, value[key])
+				fields[index].write(writer, value[key])
+			end
+		end,
+		explain = function(value: any): string?
+			if type(value) ~= "table" then
+				return nil
+			end
+
+			const probe = Codec.NewWriter()
+			for index, key in keys do
+				const field = fields[index]
+				const ok, err = pcall(field.write, probe, value[key])
 				if not ok then
-					error(string.format("field %q: %s", key, tostring(err)), 0)
+					const inner = if field.explain then field.explain(value[key]) else nil
+					return string.format("field %q: %s", key, inner or tostring(err))
 				end
 			end
+			return nil
 		end,
 		read = function(reader: Reader): { [string]: any }
 			const result = {}
@@ -497,6 +534,7 @@ end
 function Codec.WriteMessage(writer: Writer, id: number, codec: Codec?, ...: any)
 	const startCursor = writer.cursor
 	const startRefs = #writer.refs
+	const startRefSlots = #writer.refSlots
 
 	Codec.Reserve(writer, 3)
 	buffer.writeu16(writer.buf, writer.cursor, id)
@@ -505,6 +543,7 @@ function Codec.WriteMessage(writer: Writer, id: number, codec: Codec?, ...: any)
 		buffer.writeu8(writer.buf, writer.cursor + 2, FLAG_UNTYPED)
 		writer.cursor += 3
 		table.insert(writer.untyped, Codec.PackArgs(...))
+		table.insert(writer.untypedSlots, writer.cursor)
 		writeCount(writer, #writer.untyped)
 		writer.count += 1
 		return
@@ -513,16 +552,57 @@ function Codec.WriteMessage(writer: Writer, id: number, codec: Codec?, ...: any)
 	buffer.writeu8(writer.buf, writer.cursor + 2, FLAG_TYPED)
 	writer.cursor += 3
 
-	const ok, err = pcall(codec.write, writer, (...))
+	const value = (...)
+	const ok, err = pcall(codec.write, writer, value)
 	if not ok then
 		writer.cursor = startCursor
 		for index = #writer.refs, startRefs + 1, -1 do
 			writer.refs[index] = nil
 		end
-		error(err, 0)
+		for index = #writer.refSlots, startRefSlots + 1, -1 do
+			writer.refSlots[index] = nil
+		end
+		const explained = if codec.explain then codec.explain(value) else nil
+		error(explained or err, 0)
 	end
 
 	writer.count += 1
+end
+
+-- Copies every message in source onto the end of target, rebasing ref and untyped indices.
+function Codec.Append(target: Writer, source: Writer)
+	const base = target.cursor
+	const refBase = #target.refs
+	const untypedBase = #target.untyped
+	if refBase + #source.refs > MAX_COUNT or untypedBase + #source.untyped > MAX_COUNT then
+		error("too many references in one batch", 0)
+	end
+
+	Codec.Reserve(target, source.cursor)
+	buffer.copy(target.buf, base, source.buf, 0, source.cursor)
+	target.cursor += source.cursor
+	target.count += source.count
+
+	const buf = target.buf
+	if refBase > 0 then
+		for _, offset in source.refSlots do
+			buffer.writeu16(buf, base + offset, buffer.readu16(buf, base + offset) + refBase)
+		end
+	end
+	if untypedBase > 0 then
+		for _, offset in source.untypedSlots do
+			buffer.writeu16(buf, base + offset, buffer.readu16(buf, base + offset) + untypedBase)
+		end
+	end
+
+	for _, offset in source.refSlots do
+		table.insert(target.refSlots, base + offset)
+	end
+	for _, offset in source.untypedSlots do
+		table.insert(target.untypedSlots, base + offset)
+	end
+	table.move(source.refs, 1, #source.refs, refBase + 1, target.refs)
+	table.move(source.untyped, 1, #source.untyped, untypedBase + 1, target.untyped)
 end
 
 function Codec.ReadHeader(reader: Reader): (number, number)

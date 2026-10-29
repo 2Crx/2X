@@ -22,6 +22,23 @@ export type Invoker = {
 
 const INVOKE_WAIT_WARNING = 5
 
+-- Handlers run on a reused thread; a new one is only made while the previous handler is still yielding.
+local freeRunner: thread? = nil
+
+const function runHandler(handler: (...any) -> (), ...: any)
+	const runner = freeRunner
+	freeRunner = nil
+	handler(...)
+	freeRunner = runner
+end
+
+const function runnerLoop(...: any)
+	runHandler(...)
+	while true do
+		runHandler(coroutine.yield())
+	end
+end
+
 const ConnectionClass = {}
 ConnectionClass.__index = ConnectionClass
 
@@ -32,10 +49,19 @@ function ConnectionClass.Disconnect(self: any)
 
 	self.Connected = false
 
-	const handlers = self._signal._handlers
-	const index = table.find(handlers, self)
-	if index then
-		table.remove(handlers, index)
+	-- unlinked nodes keep _next so a Fire that is walking past them can continue
+	const signal = self._signal
+	if signal._head == self then
+		signal._head = self._next
+		return
+	end
+
+	local previous = signal._head
+	while previous and previous._next ~= self do
+		previous = previous._next
+	end
+	if previous then
+		previous._next = self._next
 	end
 end
 
@@ -45,7 +71,7 @@ const SignalClass = {}
 SignalClass.__index = SignalClass
 
 const function newSignal(): Signal<...any>
-	return setmetatable({ _handlers = {} }, SignalClass) :: any
+	return setmetatable({ _head = nil }, SignalClass) :: any
 end
 
 function SignalClass.Connect(self: any, handler: (...any) -> ()): Connection
@@ -55,9 +81,10 @@ function SignalClass.Connect(self: any, handler: (...any) -> ()): Connection
 		Connected = true,
 		_signal = self,
 		_handler = handler,
+		_next = self._head,
 	}, ConnectionClass)
 
-	table.insert(self._handlers, connection)
+	self._head = connection
 	return connection :: any
 end
 
@@ -79,23 +106,25 @@ function SignalClass.Wait(self: any): ...any
 end
 
 function SignalClass.Fire(self: any, ...: any)
-	const handlers = self._handlers
-	if #handlers == 0 then
-		return
-	end
-
-	for _, connection in table.clone(handlers) do
+	local connection = self._head
+	while connection do
 		if connection.Connected then
-			task.spawn(connection._handler, ...)
+			if not freeRunner then
+				freeRunner = coroutine.create(runnerLoop)
+			end
+			task.spawn(freeRunner :: thread, connection._handler, ...)
 		end
+		connection = connection._next
 	end
 end
 
 function SignalClass.DisconnectAll(self: any)
-	for _, connection in self._handlers do
+	local connection = self._head
+	while connection do
 		connection.Connected = false
+		connection = connection._next
 	end
-	table.clear(self._handlers)
+	self._head = nil
 end
 
 SignalClass.Destroy = SignalClass.DisconnectAll

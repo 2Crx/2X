@@ -2,18 +2,19 @@
 const ReplicatedStorage = game:GetService("ReplicatedStorage")
 
 const X = require(ReplicatedStorage:WaitForChild("2X"))
+const Coins = require(ReplicatedStorage["2X"].Shared.Coins)
 
 const CoinService = {
 	Dependencies = { "Coins" },
 }
 
-const wallets: { [Player]: any } = {}
+const wallets: { [Player]: X.ServerState } = {}
 
 const function createWallet(player: Player)
 	if wallets[player] then
 		return
 	end
-	wallets[player] = X.State.Player(player, X.Shared.Coins.StateName, { Coins = 0 }, { public = true })
+	wallets[player] = X.State.Player(player, Coins.StateName, { Coins = 0 }, { public = true })
 end
 
 function CoinService.Get(player: Player): number
@@ -41,8 +42,8 @@ function CoinService.Init()
 		wallets[player] = nil
 	end)
 
-	X.Network.Fired("ClaimCoins"):Connect(function(player: Player, request: { amount: number })
-		const amount = math.clamp(request.amount, 1, X.Shared.Coins.MaxPerClaim)
+	Coins.ClaimCoins:OnServer(function(player, request)
+		const amount = math.clamp(request.amount, 1, Coins.MaxPerClaim)
 		CoinService.Add(player, amount)
 	end)
 end

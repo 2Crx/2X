@@ -7,9 +7,10 @@ const Coins = {
 	Dependencies = { "Format" },
 	MaxPerClaim = 10,
 	StateName = "Wallet",
-}
 
-X.Network.Define("ClaimCoins", { amount = "u8" }, { rate = 5 })
+	-- other modules require this file directly, so the handle keeps its type
+	ClaimCoins = X.Network.Define("ClaimCoins", { amount = "u8" }, { rate = 5 }) :: X.Remote<{ amount: number }>,
+}
 
 function Coins.Display(amount: number): string
 	return X.Util.Format.Commas(amount) .. " coins"
