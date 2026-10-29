@@ -1,0 +1,20 @@
+{
+  "name": "2X",
+  "tree": {
+    "$className": "DataModel",
+    "ReplicatedStorage": {
+      "2X": {
+        "$path": "src/2X"
+      }
+    },
+    "ServerScriptService": {
+      "$path": "src/Server"
+    },
+    "StarterPlayer": {
+      "$className": "StarterPlayer",
+      "StarterPlayerScripts": {
+        "$path": "src/Client"
+      }
+    }
+  }
+}
